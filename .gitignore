@@ -14,6 +14,9 @@ work/
 *.log
 *.log.txt
 
+# 本地归档（正式备份在 git tag: backup/pre-rewrite-20261130）
+_archive/
+
 # 临时/备份
 *.bak
 *.mc2fix.bak
