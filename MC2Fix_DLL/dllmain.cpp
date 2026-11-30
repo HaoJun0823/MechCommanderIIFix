@@ -110,7 +110,7 @@ static char* __stdcall HookTextKey(void* a1, UINT uID)
     PFN_TEXTKEY orig = (PFN_TEXTKEY)g_textHook.tramp;
     char* buf = orig ? orig(a1, uID) : NULL;
 
-    if (buf && g_txtCount < 400) {
+    if (buf && g_txtCount < 8000) {
         g_txtCount++;
         // 计算可见长度（DBCS 字符串以 0 结尾，最多打 64 字节）
         int n = 0;
@@ -138,9 +138,10 @@ static HFONT WINAPI HookCreateFont(const LOGFONTA* lf)
 {
     if (lf && g_fontCount < 200) {
         g_fontCount++;
-        Log("[font] #%d name='%.32s' charset=%d height=%d width=%d weight=%d quality=%d italic=%d underline=%d",
+        Log("[font] #%d name='%.32s' charset=%d height=%d width=%d weight=%d quality=%d italic=%d underline=%d caller=0x%08X",
             g_fontCount, lf->lfFaceName, lf->lfCharSet, lf->lfHeight, lf->lfWidth,
-            lf->lfWeight, lf->lfQuality, lf->lfItalic, lf->lfUnderline);
+            lf->lfWeight, lf->lfQuality, lf->lfItalic, lf->lfUnderline,
+            (DWORD)(DWORD_PTR)_ReturnAddress());
     }
     return g_origCreateFont ? g_origCreateFont(lf) : NULL;
 }
