@@ -1,0 +1,31 @@
+# 构建产物
+MC2DDraw/build/
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.idb
+*.i64
+
+# 分析产物与本地产物
+work/
+.ddraw.dll.disabled
+*.log
+*.log.txt
+
+# 临时/备份
+*.bak
+*.mc2fix.bak
+*.try_res.bak
+_trash/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# 编辑器
+.vs/
+.vscode/
+*.user
