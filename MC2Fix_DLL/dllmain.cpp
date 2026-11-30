@@ -32,6 +32,12 @@ static const DWORD RVA_IAT_BinkOpen   = 0x0026F590;  // binkw32!_BinkOpen@8
 static const DWORD RVA_SCL           = 0x001C9E70;  // sub_5C9E70 (SetCooperativeLevel 封装)
 static const BYTE  SCL_PROLOGUE[6]   = { 0x55, 0x8B, 0xEC, 0x8B, 0x4D, 0x0C };
 
+// 独占消除：sub_598EF0(独占初始化) 入口 -> sub_598C30(纯窗口初始化 EnterWindowMode)
+// 两者签名兼容（__usercall(char), cdecl 调用者清理栈），可直接 6 字节 tail-jump。
+static const DWORD RVA_FULLINIT      = 0x00198EF0;  // sub_598EF0
+static const DWORD RVA_WINDOWINIT    = 0x00198C30;  // sub_598C30
+static const BYTE  FULLINIT_PROLOGUE[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10 }; // push ebp; mov ebp,esp; sub esp,0x10
+
 static DWORD g_base = 0x00400000;   // 运行时取主模块实际基址（防 ASLR）
 
 // ---- 日志 ----
@@ -89,6 +95,7 @@ static BOOL  g_fontEnabled = TRUE;
 static BOOL  g_fixCursorNull = TRUE;   // [Mouse] FixNull=1
 static BOOL  g_diagDisplay = TRUE;     // [Diag] Display=1 (总开关)
 static BOOL  g_diagScl = FALSE, g_diagCds = FALSE, g_diagBink = FALSE, g_diagClip = FALSE;
+static BOOL  g_noExclusive = FALSE;    // [Display] NoExclusive=1 -> 独占初始化重定向到窗口初始化
 
 static int HexVal(char c)
 {
@@ -125,6 +132,7 @@ static void ReadConfig()
     g_targetLen = ParseHex(hex, g_targetFace, sizeof(g_targetFace));
 
     g_fixCursorNull = GetPrivateProfileIntA("Mouse", "FixNull", 1, iniA) ? TRUE : FALSE;
+    g_noExclusive   = GetPrivateProfileIntA("Display", "NoExclusive", 0, iniA) ? TRUE : FALSE;
     g_diagDisplay   = GetPrivateProfileIntA("Diag",  "Display", 1, iniA) ? TRUE : FALSE;
     g_diagScl  = g_diagDisplay && GetPrivateProfileIntA("Diag", "SCL",  0, iniA) ? TRUE : FALSE;
     g_diagCds  = g_diagDisplay && GetPrivateProfileIntA("Diag", "CDS",  0, iniA) ? TRUE : FALSE;
@@ -405,6 +413,41 @@ static void InstallCDSHooks()
     }
 }
 
+// ===========================================================================
+// 4) 独占消除：把 sub_598EF0(独占初始化) 入口 tail-jump 到 sub_598C30(窗口初始化)
+//    纯数据 patch，detour 是游戏自己的函数，不调用本 DLL 任何代码 -> 不会像
+//    SCL inline hook 那样在显示初始化早期崩溃。带 ini 开关可一键回退。
+// ===========================================================================
+static BOOL InstallNoExclusiveRedirect()
+{
+    DWORD va  = g_base + RVA_FULLINIT;
+    DWORD dst = g_base + RVA_WINDOWINIT;
+    BYTE* p = (BYTE*)va;
+    Log("[DEXCL] prologue @0x%08X: %02X %02X %02X %02X %02X %02X -> dst 0x%08X",
+        va, p[0], p[1], p[2], p[3], p[4], p[5], dst);
+    if (memcmp(p, FULLINIT_PROLOGUE, 6) != 0) {
+        Log("[DEXCL] prologue mismatch -> skip (no modification)");
+        return FALSE;
+    }
+
+    BYTE patch[6];
+    patch[0] = 0xE9;
+    LONG rel = (LONG)(dst - (va + 5));   // E9 rel32: 目标 = 下条指令(va+5) + rel
+    memcpy(patch + 1, &rel, 4);
+    patch[5] = 0x90;
+    DWORD old = 0;
+    if (!VirtualProtect(p, 6, PAGE_EXECUTE_READWRITE, &old)) {
+        Log("[DEXCL] VirtualProtect failed");
+        return FALSE;
+    }
+    memcpy(p, patch, 6);
+    DWORD tmp = 0;
+    VirtualProtect(p, 6, old, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), p, 6);
+    Log("[DEXCL] INSTALLED sub_598EF0 -> sub_598C30 (rel=%ld): no SCL(17)", rel);
+    return TRUE;
+}
+
 // ---- 入口 ----
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 {
@@ -427,6 +470,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         if (g_fixCursorNull)
             HookIat(g_slotSetCursor, RVA_IAT_SetCursor, "user32.dll",
                     "SetCursor", (void*)HookSetCursor);
+
+        // 独占消除（核心）：游戏自带 sub_598C30 纯窗口初始化，稳定可用；
+        // 把独占初始化 sub_598EF0 入口重定向过去，从源头不进 SCL(17)。
+        if (g_noExclusive)
+            InstallNoExclusiveRedirect();
 
         // 只读诊断：4 类独立开关，便于二分定位（默认按 ini，全 0 = 不装任何诊断）
         if (g_diagClip) {
