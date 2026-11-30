@@ -87,7 +87,8 @@ static char  g_replaceFace[LF_FACESIZE] = "Microsoft YaHei";
 static int   g_charSet = 134;
 static BOOL  g_fontEnabled = TRUE;
 static BOOL  g_fixCursorNull = TRUE;   // [Mouse] FixNull=1
-static BOOL  g_diagDisplay = TRUE;     // [Diag] Display=1
+static BOOL  g_diagDisplay = TRUE;     // [Diag] Display=1 (总开关)
+static BOOL  g_diagScl = FALSE, g_diagCds = FALSE, g_diagBink = FALSE, g_diagClip = FALSE;
 
 static int HexVal(char c)
 {
@@ -125,6 +126,10 @@ static void ReadConfig()
 
     g_fixCursorNull = GetPrivateProfileIntA("Mouse", "FixNull", 1, iniA) ? TRUE : FALSE;
     g_diagDisplay   = GetPrivateProfileIntA("Diag",  "Display", 1, iniA) ? TRUE : FALSE;
+    g_diagScl  = g_diagDisplay && GetPrivateProfileIntA("Diag", "SCL",  0, iniA) ? TRUE : FALSE;
+    g_diagCds  = g_diagDisplay && GetPrivateProfileIntA("Diag", "CDS",  0, iniA) ? TRUE : FALSE;
+    g_diagBink = g_diagDisplay && GetPrivateProfileIntA("Diag", "Bink", 0, iniA) ? TRUE : FALSE;
+    g_diagClip = g_diagDisplay && GetPrivateProfileIntA("Diag", "Clip", 0, iniA) ? TRUE : FALSE;
 
     Log("[cfg] font=%d replace='%s' cs=%d targetLen=%d | FixNull=%d DiagDisplay=%d",
         g_fontEnabled, g_replaceFace, g_charSet, g_targetLen, g_fixCursorNull, g_diagDisplay);
@@ -423,18 +428,28 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
             HookIat(g_slotSetCursor, RVA_IAT_SetCursor, "user32.dll",
                     "SetCursor", (void*)HookSetCursor);
 
-        if (g_diagDisplay) {
-            // 只读诊断
+        // 只读诊断：4 类独立开关，便于二分定位（默认按 ini，全 0 = 不装任何诊断）
+        if (g_diagClip) {
             HookIat(g_slotClipCursor, RVA_IAT_ClipCursor, "user32.dll",
                     "ClipCursor", (void*)HookClipCursor);
+            Log("[init] diag ClipCursor ON");
+        }
+        if (g_diagBink) {
             HookIat(g_slotBinkOpen, RVA_IAT_BinkOpen, "binkw32.dll",
                     "_BinkOpen@8", (void*)HookBinkOpen);
+            Log("[init] diag BinkOpen ON");
+        }
+        if (g_diagScl) {
             InstallSCLHook();
+            Log("[init] diag SCL ON");
+        }
+        if (g_diagCds) {
             InstallCDSHooks();
+            Log("[init] diag CDS ON");
         }
 
-        Log("[init] 就绪：字体接管 + 鼠标修复(=%d) + 显示只读诊断(=%d)，显示行为未改动",
-            g_fixCursorNull, g_diagDisplay);
+        Log("[init] 就绪：字体 + 鼠标修复(=%d) | diag clip=%d bink=%d scl=%d cds=%d",
+            g_fixCursorNull, g_diagClip, g_diagBink, g_diagScl, g_diagCds);
     } else if (reason == DLL_PROCESS_DETACH) {
         if (g_log) { fclose(g_log); g_log = NULL; }
     }
