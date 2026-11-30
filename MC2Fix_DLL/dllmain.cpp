@@ -29,6 +29,8 @@ static const DWORD RVA_IAT_CreateFont = 0x0026F05C;  // gdi32!CreateFontIndirect
 static const DWORD RVA_IAT_SetCursor  = 0x0026F458;  // user32!SetCursor
 static const DWORD RVA_IAT_ClipCursor = 0x0026F4D8;  // user32!ClipCursor
 static const DWORD RVA_IAT_BinkOpen   = 0x0026F590;  // binkw32!_BinkOpen@8
+static const DWORD RVA_IAT_SetWindowPos = 0x0026F4E4;  // user32!SetWindowPos
+static const DWORD RVA_HWWND          = 0x0035B0F0;  // 全局 hWnd (dword_75B0F0)，游戏主窗口句柄
 static const DWORD RVA_SCL           = 0x001C9E70;  // sub_5C9E70 (SetCooperativeLevel 封装)
 static const BYTE  SCL_PROLOGUE[6]   = { 0x55, 0x8B, 0xEC, 0x8B, 0x4D, 0x0C };
 
@@ -96,6 +98,7 @@ static BOOL  g_fixCursorNull = TRUE;   // [Mouse] FixNull=1
 static BOOL  g_diagDisplay = TRUE;     // [Diag] Display=1 (总开关)
 static BOOL  g_diagScl = FALSE, g_diagCds = FALSE, g_diagBink = FALSE, g_diagClip = FALSE;
 static BOOL  g_noExclusive = FALSE;    // [Display] NoExclusive=1 -> 独占初始化重定向到窗口初始化
+static BOOL  g_borderless = FALSE;     // [Display] Borderless=1 -> 主窗口无边框铺满主屏
 
 static int HexVal(char c)
 {
@@ -133,6 +136,7 @@ static void ReadConfig()
 
     g_fixCursorNull = GetPrivateProfileIntA("Mouse", "FixNull", 1, iniA) ? TRUE : FALSE;
     g_noExclusive   = GetPrivateProfileIntA("Display", "NoExclusive", 0, iniA) ? TRUE : FALSE;
+    g_borderless    = GetPrivateProfileIntA("Display", "Borderless", 0, iniA) ? TRUE : FALSE;
     g_diagDisplay   = GetPrivateProfileIntA("Diag",  "Display", 1, iniA) ? TRUE : FALSE;
     g_diagScl  = g_diagDisplay && GetPrivateProfileIntA("Diag", "SCL",  0, iniA) ? TRUE : FALSE;
     g_diagCds  = g_diagDisplay && GetPrivateProfileIntA("Diag", "CDS",  0, iniA) ? TRUE : FALSE;
@@ -185,7 +189,21 @@ static HFONT WINAPI HookCreateFont(const LOGFONTA* lf)
 // 通用 IAT hook
 // ===========================================================================
 struct IatSlot { DWORD va; void* orig; BOOL ok; };
-static IatSlot g_slotCreateFont, g_slotSetCursor, g_slotClipCursor, g_slotBinkOpen;
+static IatSlot g_slotCreateFont, g_slotSetCursor, g_slotClipCursor, g_slotBinkOpen, g_slotSetWindowPos;
+
+// 主屏矩形（在 DllMain 早期缓存，detour 里不调用 EnumDisplayMonitors）
+static RECT g_primaryMonitor = { 0, 0, 0, 0 };
+static void CachePrimaryMonitor()
+{
+    g_primaryMonitor.left = 0; g_primaryMonitor.top = 0;
+    g_primaryMonitor.right = GetSystemMetrics(SM_CXSCREEN);
+    g_primaryMonitor.bottom = GetSystemMetrics(SM_CYSCREEN);
+    Log("[BORDER] primary monitor = (%d,%d)-(%d,%d) %dx%d",
+        g_primaryMonitor.left, g_primaryMonitor.top,
+        g_primaryMonitor.right, g_primaryMonitor.bottom,
+        g_primaryMonitor.right - g_primaryMonitor.left,
+        g_primaryMonitor.bottom - g_primaryMonitor.top);
+}
 
 static BOOL HookIat(IatSlot& s, DWORD rva, const char* expectMod,
                     const char* expectFunc, void* detour)
@@ -227,6 +245,44 @@ static HCURSOR WINAPI HookSetCursor(HCURSOR hCursor)
     }
     PFN_SetCursor orig = (PFN_SetCursor)g_slotSetCursor.orig;
     return orig ? orig(hCursor) : NULL;
+}
+
+// ===========================================================================
+// 5) 无边框铺满主屏：hook 主程序 SetWindowPos，把主窗口钉在主屏并铺满
+//    游戏全局 hWnd 存于 dword_75B0F0；sub_598C30 / sub_599770 会调用
+//    SetWindowPos(GWL) 调整主窗口。这里只针对该 hWnd，强制铺满主屏。
+//    注意：DirectDraw 表面尺寸由 wSrc×cy 决定，窗口放大后若画面只占一角，
+//    需另行同步 surface 尺寸（见后续探针结果）。
+// ===========================================================================
+typedef BOOL (WINAPI *PFN_SetWindowPos)(HWND, HWND, int, int, int, int, UINT);
+static HWND GetGameHwnd()
+{
+    DWORD* p = (DWORD*)(g_base + RVA_HWWND);
+    return (HWND)(DWORD_PTR)*p;
+}
+static int g_borderHits = 0;
+static BOOL WINAPI HookSetWindowPos(HWND hWnd, HWND hWndInsertAfter,
+                                     int x, int y, int cx, int cy, UINT uFlags)
+{
+    HWND gameHwnd = GetGameHwnd();
+    if (g_borderless && gameHwnd && hWnd == gameHwnd) {
+        DWORD caller = (DWORD)(DWORD_PTR)_ReturnAddress();
+        // 强制无边框样式（WS_POPUP）；窗口模式下游戏用带边框样式 0x10CB0000
+        if (!(GetWindowLongA(hWnd, GWL_STYLE) & WS_POPUP)) {
+            SetWindowLongA(hWnd, GWL_STYLE, WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+        }
+        // 铺满主屏
+        x = g_primaryMonitor.left;
+        y = g_primaryMonitor.top;
+        cx = g_primaryMonitor.right - g_primaryMonitor.left;
+        cy = g_primaryMonitor.bottom - g_primaryMonitor.top;
+        uFlags = SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW;
+        if (g_borderHits < 12)
+            Log("[BORDER] hit#%d caller=0x%08X hwnd=%p -> (%d,%d %dx%d) style=0x%08X",
+                ++g_borderHits, caller, hWnd, x, y, cx, cy, GetWindowLongA(hWnd, GWL_STYLE));
+    }
+    PFN_SetWindowPos orig = (PFN_SetWindowPos)g_slotSetWindowPos.orig;
+    return orig ? orig(hWnd, hWndInsertAfter, x, y, cx, cy, uFlags) : FALSE;
 }
 
 // ===========================================================================
@@ -475,6 +531,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         // 把独占初始化 sub_598EF0 入口重定向过去，从源头不进 SCL(17)。
         if (g_noExclusive)
             InstallNoExclusiveRedirect();
+
+        // 无边框铺满主屏：hook 主程序 SetWindowPos IAT。缓存主屏矩形。
+        if (g_borderless) {
+            CachePrimaryMonitor();
+            HookIat(g_slotSetWindowPos, RVA_IAT_SetWindowPos, "user32.dll",
+                    "SetWindowPos", (void*)HookSetWindowPos);
+            Log("[BORDER] Borderless hook ON");
+        }
 
         // 只读诊断：4 类独立开关，便于二分定位（默认按 ini，全 0 = 不装任何诊断）
         if (g_diagClip) {
