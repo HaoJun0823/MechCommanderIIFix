@@ -31,6 +31,12 @@ static const DWORD RVA_IAT_ClipCursor = 0x0026F4D8;  // user32!ClipCursor
 static const DWORD RVA_IAT_BinkOpen   = 0x0026F590;  // binkw32!_BinkOpen@8
 static const DWORD RVA_IAT_SetWindowPos = 0x0026F4E4;  // user32!SetWindowPos
 static const DWORD RVA_HWWND          = 0x0035B0F0;  // 全局 hWnd (dword_75B0F0)，游戏主窗口句柄
+// 渲染分辨率全局（改这些可让 sub_59A8B0 按新尺寸建表面）
+static const DWORD RVA_wSrc           = 0x0034AC08;  // dword_74AC08
+static const DWORD RVA_cy             = 0x0034AC0C;  // dword_74AC0C
+static const DWORD RVA_74BD4C         = 0x0034BD4C;  // 缓存的 wSrc
+static const DWORD RVA_74BD48         = 0x0034BD48;  // 缓存的 cy
+static const DWORD RVA_6B3748         = 0x002B3748;  // 宽度档位（0=用 wSrc 原值）
 static const DWORD RVA_SCL           = 0x001C9E70;  // sub_5C9E70 (SetCooperativeLevel 封装)
 static const BYTE  SCL_PROLOGUE[6]   = { 0x55, 0x8B, 0xEC, 0x8B, 0x4D, 0x0C };
 
@@ -99,6 +105,7 @@ static BOOL  g_diagDisplay = TRUE;     // [Diag] Display=1 (总开关)
 static BOOL  g_diagScl = FALSE, g_diagCds = FALSE, g_diagBink = FALSE, g_diagClip = FALSE;
 static BOOL  g_noExclusive = FALSE;    // [Display] NoExclusive=1 -> 独占初始化重定向到窗口初始化
 static BOOL  g_borderless = FALSE;     // [Display] Borderless=1 -> 主窗口无边框铺满主屏
+static int   g_forceW = 0, g_forceH = 0;  // [Resolution] ForceW/ForceH -> 覆盖渲染尺寸
 
 static int HexVal(char c)
 {
@@ -137,6 +144,8 @@ static void ReadConfig()
     g_fixCursorNull = GetPrivateProfileIntA("Mouse", "FixNull", 1, iniA) ? TRUE : FALSE;
     g_noExclusive   = GetPrivateProfileIntA("Display", "NoExclusive", 0, iniA) ? TRUE : FALSE;
     g_borderless    = GetPrivateProfileIntA("Display", "Borderless", 0, iniA) ? TRUE : FALSE;
+    g_forceW        = GetPrivateProfileIntA("Resolution", "ForceW", 0, iniA);
+    g_forceH        = GetPrivateProfileIntA("Resolution", "ForceH", 0, iniA);
     g_diagDisplay   = GetPrivateProfileIntA("Diag",  "Display", 1, iniA) ? TRUE : FALSE;
     g_diagScl  = g_diagDisplay && GetPrivateProfileIntA("Diag", "SCL",  0, iniA) ? TRUE : FALSE;
     g_diagCds  = g_diagDisplay && GetPrivateProfileIntA("Diag", "CDS",  0, iniA) ? TRUE : FALSE;
@@ -261,12 +270,16 @@ static HWND GetGameHwnd()
     return (HWND)(DWORD_PTR)*p;
 }
 static int g_borderHits = 0;
+static BYTE* g_resDet = NULL;   // 分辨率 detour 基址，计数器在 +0x60（供稍后安全读日志）
+// 渲染尺寸覆盖已改由 InstallResHook() 在 0x5989A8 建表面前完成，
+// 不再在 SetWindowPos 里 late-write（那个时机已实证太晚，且会与表面尺寸不一致）。
 static BOOL WINAPI HookSetWindowPos(HWND hWnd, HWND hWndInsertAfter,
                                      int x, int y, int cx, int cy, UINT uFlags)
 {
     HWND gameHwnd = GetGameHwnd();
     if (g_borderless && gameHwnd && hWnd == gameHwnd) {
         DWORD caller = (DWORD)(DWORD_PTR)_ReturnAddress();
+        // sub_598C30 里 SetWindowPos 只负责摆窗口；渲染尺寸由 InstallResHook() 在建表面前覆盖
         // 强制无边框样式（WS_POPUP）；窗口模式下游戏用带边框样式 0x10CB0000
         if (!(GetWindowLongA(hWnd, GWL_STYLE) & WS_POPUP)) {
             SetWindowLongA(hWnd, GWL_STYLE, WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
@@ -277,9 +290,15 @@ static BOOL WINAPI HookSetWindowPos(HWND hWnd, HWND hWndInsertAfter,
         cx = g_primaryMonitor.right - g_primaryMonitor.left;
         cy = g_primaryMonitor.bottom - g_primaryMonitor.top;
         uFlags = SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW;
-        if (g_borderHits < 12)
-            Log("[BORDER] hit#%d caller=0x%08X hwnd=%p -> (%d,%d %dx%d) style=0x%08X",
-                ++g_borderHits, caller, hWnd, x, y, cx, cy, GetWindowLongA(hWnd, GWL_STYLE));
+        if (g_borderHits < 12) {
+            DWORD detHits = g_resDet ? *(DWORD*)(g_resDet + 0x60) : 0xFFFFFFFF;
+            DWORD curW = *(DWORD*)(g_base + RVA_wSrc);
+            DWORD curH = *(DWORD*)(g_base + RVA_cy);
+            Log("[BORDER] hit#%d caller=0x%08X hwnd=%p -> (%d,%d %dx%d) style=0x%08X "
+                "| RES detHits=%u wSrc=%d cy=%d",
+                ++g_borderHits, caller, hWnd, x, y, cx, cy, GetWindowLongA(hWnd, GWL_STYLE),
+                detHits, curW, curH);
+        }
     }
     PFN_SetWindowPos orig = (PFN_SetWindowPos)g_slotSetWindowPos.orig;
     return orig ? orig(hWnd, hWndInsertAfter, x, y, cx, cy, uFlags) : FALSE;
@@ -469,6 +488,73 @@ static void InstallCDSHooks()
     }
 }
 
+// 6) 渲染分辨率覆盖：hook sub_598220 入口，改写其 stdcall 参数 a1(wSrc)/a2(cy)
+//    sub_598220 是游戏官方分辨率设置入口（16 处调用：配置加载 + 选项菜单），
+//    它写 wSrc/cy/74BD4C/74BD48 并把 dword_6B3748 清零（=用缓存分支）。
+//    sub_598C30 每次显示初始化都按 dword_6B3748 重算 wSrc/cy：
+//      - 0 -> 用缓存 74BD4C/48（正是 sub_598220 写的）
+//      - 1600 -> 硬编码 1600x1200（4:3！这就是 cy 变 1200 的原因）
+//    因此用"非白名单宽度"（如 1920）让 sub_5989A0 的 switch 落到 default
+//    并把 6B3748=0，从而稳定走缓存分支，避免 4:3 强制。
+//    入口 0x598220: A1 08 AC 74 00 = mov eax,[wSrc]（5 字节，正好放 E9 rel32）。
+//    detour 改 [esp+4]/[esp+8] 后执行原指令，跳回 0x598225。纯机器码，
+//    不调任何 C 函数 —— 规避 SCL inline hook 崩溃根因。
+static const DWORD RVA_RES_SETTER   = 0x00198220;  // sub_598220 入口
+static const DWORD RVA_RES_NEXT     = 0x00198225;  // 原第 2 条指令
+static const BYTE  RES_SETTER_PROLOGUE[5] = { 0xA1, 0x08, 0xAC, 0x74, 0x00 };
+
+static void EmitU32(BYTE* p, DWORD v) { memcpy(p, &v, 4); }
+static BOOL InstallResHook()
+{
+    if (g_forceW <= 0 || g_forceH <= 0) {
+        Log("[RES] ForceW/ForceH not set -> skip");
+        return FALSE;
+    }
+    DWORD va = g_base + RVA_RES_SETTER;
+    BYTE* p = (BYTE*)va;
+    Log("[RES] hook @0x%08X bytes=%02X %02X %02X %02X %02X",
+        va, p[0], p[1], p[2], p[3], p[4]);
+    if (memcmp(p, RES_SETTER_PROLOGUE, 5) != 0) {
+        Log("[RES] prologue mismatch -> skip (no modification)");
+        return FALSE;
+    }
+
+    DWORD aW = g_base + RVA_wSrc;   // 原指令 mov eax,[wSrc] 的绝对地址
+    DWORD W = (DWORD)g_forceW, H = (DWORD)g_forceH;
+    DWORD back = g_base + RVA_RES_NEXT;   // 0x598225
+
+    BYTE* det = (BYTE*)VirtualAlloc(NULL, 128, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!det) { Log("[RES] VirtualAlloc failed"); return FALSE; }
+    g_resDet = det;
+    *(DWORD*)(det + 0x60) = 0;   // 诊断计数器：detour 每次命中 +1（纯内存写）
+    int n = 0;
+    det[n++] = 0xFF; det[n++] = 0x05; EmitU32(det + n, (DWORD)(det + 0x60)); n += 4;  // inc [counter]
+    det[n++] = 0xC7; det[n++] = 0x44; det[n++] = 0x24; det[n++] = 0x04;
+    EmitU32(det + n, W); n += 4;                                    // mov dword ptr [esp+4], W  (arg_0)
+    det[n++] = 0xC7; det[n++] = 0x44; det[n++] = 0x24; det[n++] = 0x08;
+    EmitU32(det + n, H); n += 4;                                    // mov dword ptr [esp+8], H  (arg_4)
+    det[n++] = 0xA1; EmitU32(det + n, aW); n += 4;                  // mov eax,[wSrc] 原指令
+    det[n++] = 0xE9;                                                // jmp back -> 0x598225
+    DWORD rel = back - (DWORD)(DWORD_PTR)(det + n + 4);
+    EmitU32(det + n, rel); n += 4;
+
+    BYTE patch[5];
+    patch[0] = 0xE9;
+    LONG prel = (LONG)((DWORD_PTR)det - (DWORD_PTR)(p + 5));
+    memcpy(patch + 1, &prel, 4);
+    DWORD old = 0;
+    if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        Log("[RES] VirtualProtect failed"); return FALSE;
+    }
+    memcpy(p, patch, 5);
+    DWORD tmp = 0;
+    VirtualProtect(p, 5, old, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), p, 5);
+    Log("[RES] INSTALLED %dx%d detour@%p @0x%08X len=%d (rewrite sub_598220 a1/a2)",
+        g_forceW, g_forceH, det, va, n);
+    return TRUE;
+}
+
 // ===========================================================================
 // 4) 独占消除：把 sub_598EF0(独占初始化) 入口 tail-jump 到 sub_598C30(窗口初始化)
 //    纯数据 patch，detour 是游戏自己的函数，不调用本 DLL 任何代码 -> 不会像
@@ -539,6 +625,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
                     "SetWindowPos", (void*)HookSetWindowPos);
             Log("[BORDER] Borderless hook ON");
         }
+
+        // 渲染分辨率覆盖：在 0x5989A8 建表面前写 wSrc/cy（独立于 Borderless/NoExclusive）
+        if (g_forceW > 0 && g_forceH > 0)
+            InstallResHook();
 
         // 只读诊断：4 类独立开关，便于二分定位（默认按 ini，全 0 = 不装任何诊断）
         if (g_diagClip) {
