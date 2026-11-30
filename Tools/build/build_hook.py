@@ -116,6 +116,10 @@ def deploy(asi, game):
     shutil.copy2(loader_src, game / "winmm.dll")
     print(f"[deploy] {game / asi.name}")
     print(f"[deploy] {game / 'winmm.dll'}  (ASI loader)")
+    ini_src = ROOT / "dist" / "common" / "MC2Hook.ini"
+    if ini_src.is_file():
+        shutil.copy2(ini_src, game / "MC2Hook.ini")
+        print(f"[deploy] {game / 'MC2Hook.ini'}  (字体接管配置)")
 
 
 def main():
