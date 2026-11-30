@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <intrin.h>   // _ReturnAddress()：记录是谁调用的目标函数
 
 // sub_5C9E70 (VA) = base(0x400000) + RVA(0x1C9E70)
 static const DWORD RVA_SETCOOP = 0x1C9E70;
@@ -33,6 +34,9 @@ struct InlineHook6 {
 static InlineHook6 g_hook;
 static FILE* g_log = NULL;
 static wchar_t g_logPath[MAX_PATH] = { 0 };
+static DWORD g_t0 = 0;          // 进程启动参考点（GetTickCount）
+static DWORD g_tLast = 0;       // 上一条日志的时间，用于算间隔
+static DWORD g_seq = 0;         // 日志序号
 
 static void Log(const char* fmt, ...)
 {
@@ -40,6 +44,21 @@ static void Log(const char* fmt, ...)
         g_log = _wfopen(g_logPath, L"a");
         if (!g_log) return;
     }
+
+    // 时间戳：绝对钟点 + 相对启动毫秒 + 距上一条的间隔 + 序号
+    DWORD now = GetTickCount();
+    if (g_t0 == 0) g_t0 = now;
+    DWORD rel = now - g_t0;
+    DWORD dt  = (g_tLast == 0) ? 0 : (now - g_tLast);
+    g_tLast = now;
+    DWORD seq = ++g_seq;
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fprintf(g_log, "[%02d:%02d:%02d.%03d +%6ums d+%5ums #%05u] ",
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+            rel, dt, seq);
+
     va_list ap;
     va_start(ap, fmt);
     vfprintf(g_log, fmt, ap);
@@ -79,11 +98,16 @@ static int __stdcall DetourSetCoop(void* pDD, void* hwnd, DWORD flags)
     DWORD newFlags = flags;
     if (newFlags == 0x11) newFlags = 0x08;   // 独占 -> 窗口
 
+    // 返回地址 = 游戏里 call sub_5C9E70 的下一条指令 VA
+    // 0x599110 = 唯一独占调用点；0x599926/0x5999DC/... = 清理点
+    void* caller = _ReturnAddress();
+    DWORD tid = GetCurrentThreadId();
+
     PFN_SETCoop orig = (PFN_SETCoop)g_hook.tramp;
     int hr = orig ? orig(pDD, hwnd, newFlags) : 0x80004005;
 
-    Log("[hook] SetCooperativeLevel(pDD=%p, hwnd=%p) flags 0x%X -> 0x%X, hr=0x%08X",
-        pDD, hwnd, flags, newFlags, hr);
+    Log("[hook] SCL pDD=%p hwnd=%p flags 0x%X->0x%X hr=0x%08X caller=0x%p tid=%u",
+        pDD, hwnd, flags, newFlags, hr, caller, tid);
     return hr;
 }
 
@@ -136,7 +160,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         InitLogPath(hModule);
-        Log("==== MC2Hook 原型#1 启动 ====");
+        // 每次启动重写日志，避免上一次测试的记录混进来
+        FILE* f = _wfopen(g_logPath, L"w");
+        if (f) fclose(f);
+        Log("==== MC2Hook 原型#1b（带时间戳/caller）启动 ====");
+        Log("[legend] 列: 钟点.毫秒 | 相对启动ms | 距上条ms | 序号; caller=调用返回VA, tid=线程ID");
         if (!IsTargetExe()) return TRUE;
 
         HMODULE mod = GetModuleHandleA(NULL);
