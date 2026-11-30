@@ -30,6 +30,7 @@ static const DWORD RVA_IAT_SetCursor  = 0x0026F458;  // user32!SetCursor
 static const DWORD RVA_IAT_ClipCursor = 0x0026F4D8;  // user32!ClipCursor
 static const DWORD RVA_IAT_BinkOpen   = 0x0026F590;  // binkw32!_BinkOpen@8
 static const DWORD RVA_IAT_SetWindowPos = 0x0026F4E4;  // user32!SetWindowPos
+static const DWORD RVA_IAT_BitBlt   = 0x0026F054;  // gdi32!BitBlt (present GDI 路径)
 static const DWORD RVA_HWWND          = 0x0035B0F0;  // 全局 hWnd (dword_75B0F0)，游戏主窗口句柄
 // 渲染分辨率全局（改这些可让 sub_59A8B0 按新尺寸建表面）
 static const DWORD RVA_wSrc           = 0x0034AC08;  // dword_74AC08
@@ -106,6 +107,8 @@ static BOOL  g_diagScl = FALSE, g_diagCds = FALSE, g_diagBink = FALSE, g_diagCli
 static BOOL  g_noExclusive = FALSE;    // [Display] NoExclusive=1 -> 独占初始化重定向到窗口初始化
 static BOOL  g_borderless = FALSE;     // [Display] Borderless=1 -> 主窗口无边框铺满主屏
 static int   g_forceW = 0, g_forceH = 0;  // [Resolution] ForceW/ForceH -> 覆盖渲染尺寸
+static BOOL  g_stretch = FALSE;        // [Stretch] Enabled=1 -> present Blt 拉伸 backbuffer 铺满窗口
+static int   g_stretchMode = 1;        // [Stretch] Mode: 1=拉伸到窗口客户区(铺满), 0=不拉伸
 
 static int HexVal(char c)
 {
@@ -146,6 +149,8 @@ static void ReadConfig()
     g_borderless    = GetPrivateProfileIntA("Display", "Borderless", 0, iniA) ? TRUE : FALSE;
     g_forceW        = GetPrivateProfileIntA("Resolution", "ForceW", 0, iniA);
     g_forceH        = GetPrivateProfileIntA("Resolution", "ForceH", 0, iniA);
+    g_stretch       = GetPrivateProfileIntA("Stretch", "Enabled", 0, iniA) ? TRUE : FALSE;
+    g_stretchMode   = GetPrivateProfileIntA("Stretch", "Mode", 1, iniA);
     g_diagDisplay   = GetPrivateProfileIntA("Diag",  "Display", 1, iniA) ? TRUE : FALSE;
     g_diagScl  = g_diagDisplay && GetPrivateProfileIntA("Diag", "SCL",  0, iniA) ? TRUE : FALSE;
     g_diagCds  = g_diagDisplay && GetPrivateProfileIntA("Diag", "CDS",  0, iniA) ? TRUE : FALSE;
@@ -590,6 +595,41 @@ static BOOL InstallNoExclusiveRedirect()
     return TRUE;
 }
 
+// ===========================================================================
+// 7) present 拉伸：hook gdi32!BitBlt (IAT @0x26F054)
+//    实机调查(mc2stretch 静态 + 计数器动态)证实：当前 dword_74BD70(DDraw primary)=0，
+//    sub_599540 走 GDI 路径：BitBlt(窗口DC, 0,0,wSrc,cy, backbufDC, 0,0, SRCCOPY)
+//    —— 1:1 拷贝，画面贴左上角。sub_5CA1C0(DDraw Blt)只在启动调3次，非 present 主路。
+//    这里把"目标是主窗口DC + 尺寸恰为 wSrc×cy"的 BitBlt 改调 StretchBlt，
+//    拉伸到客户区(2560x1440)铺满。其余 BitBlt(游戏内部控件/离屏)一律放行。
+// ===========================================================================
+typedef BOOL (WINAPI *PFN_BitBlt)(HDC,int,int,int,int,HDC,int,int,DWORD);
+typedef BOOL (WINAPI *PFN_StretchBlt)(HDC,int,int,int,int,HDC,int,int,int,int,DWORD);
+static IatSlot g_slotBitBlt;
+static PFN_StretchBlt g_pfnStretchBlt = NULL;
+static int g_bltStretched = 0;
+static BOOL WINAPI HookBitBlt(HDC hdcDest, int xDest, int yDest, int wDest, int hDest,
+                              HDC hdcSrc, int xSrc, int ySrc, DWORD rop)
+{
+    HWND gameHwnd = GetGameHwnd();
+    int wantW = *(int*)(g_base + RVA_wSrc);
+    int wantH = *(int*)(g_base + RVA_cy);
+    // 判定 present：目标 DC 属于游戏主窗口，且拷贝尺寸 == 当前 backbuffer 尺寸
+    if (g_stretch && g_pfnStretchBlt && gameHwnd && hdcDest &&
+        wDest == wantW && hDest == wantH && WindowFromDC(hdcDest) == gameHwnd)
+    {
+        int cw = g_primaryMonitor.right - g_primaryMonitor.left;
+        int ch = g_primaryMonitor.bottom - g_primaryMonitor.top;
+        if (g_bltStretched < 8)
+            Log("[STRETCH] BitBlt %dx%d -> StretchBlt %dx%d caller=0x%08X",
+                wDest, hDest, cw, ch, (DWORD)(DWORD_PTR)_ReturnAddress());
+        g_bltStretched++;
+        return g_pfnStretchBlt(hdcDest, 0, 0, cw, ch, hdcSrc, xSrc, ySrc, wantW, wantH, rop);
+    }
+    PFN_BitBlt orig = (PFN_BitBlt)g_slotBitBlt.orig;
+    return orig ? orig(hdcDest, xDest, yDest, wDest, hDest, hdcSrc, xSrc, ySrc, rop) : FALSE;
+}
+
 // ---- 入口 ----
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 {
@@ -626,9 +666,17 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
             Log("[BORDER] Borderless hook ON");
         }
 
-        // 渲染分辨率覆盖：在 0x5989A8 建表面前写 wSrc/cy（独立于 Borderless/NoExclusive）
+        // 渲染分辨率覆盖：hook sub_598220 改写宽高参数（独立于 Borderless/NoExclusive）
         if (g_forceW > 0 && g_forceH > 0)
             InstallResHook();
+
+        // present 拉伸：hook gdi32!BitBlt IAT，把 backbuffer 1:1 拷贝改 StretchBlt 铺满窗口
+        if (g_stretch) {
+            g_pfnStretchBlt = (PFN_StretchBlt)(void*)GetProcAddress(GetModuleHandleA("gdi32.dll"), "StretchBlt");
+            HookIat(g_slotBitBlt, RVA_IAT_BitBlt, "gdi32.dll", "BitBlt", (void*)HookBitBlt);
+            Log("[STRETCH] BitBlt IAT hook ON (StretchBlt=%p)", (void*)g_pfnStretchBlt);
+        }
+
 
         // 只读诊断：4 类独立开关，便于二分定位（默认按 ini，全 0 = 不装任何诊断）
         if (g_diagClip) {
