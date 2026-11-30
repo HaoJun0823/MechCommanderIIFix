@@ -1,5 +1,6 @@
 # 构建产物
 MC2DDraw/build/
+MC2Fix_DLL/build/
 *.obj
 *.exp
 *.lib
