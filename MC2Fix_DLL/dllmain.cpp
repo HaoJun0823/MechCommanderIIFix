@@ -1,38 +1,35 @@
-// MC2Hook.asi — 原型#2：精确 hook LoadStringA，仅对 Language.dll 走 CP950(Big5) 转换
+// MC2Hook.asi — 诊断版：只记录，不修改任何游戏行为
 // 非官方个人作品，未获游戏官方授权；禁止商业使用。
 // ============================================================================
 // 目标：Mc2Rel_Crack.exe（明文构建，ImageBase 0x00400000）
 //
-// 根因：Language.dll 的字符串是 UTF-16LE 繁体，但游戏用 LoadStringA（A 版）
-//       按进程 ACP=936(GBK) 转成 ANSI，再用"新細明體"(Big5 charset) 渲染
-//       → 字节与字体 charset 不匹配 → 菜单乱码。
-//       mc2res.dll 的版权串走另一路径，显示正常。
+// 目的：查明"菜单九个字"到底走哪条文本入口、用什么字体渲染。
+//   - Hook sub_591DB0 (0x591DB0)：所有文本读取的总入口，记录 uID + 返回字节 hex
+//   - Hook CreateFontIndirectA (IAT 0x26F05C)：记录每个字体的名字/charset/height
 //
-// 修复：hook LoadStringA（IAT VA 0x66F508），仅当 hInstance == Language.dll
-//       模块基址时：用 LoadStringW 取 UTF-16LE 原文 → WideCharToMultiByte(CP950)
-//       转成 Big5 字节写回 lpBuffer。其余模块（含 mc2res.dll）一律放行原函数。
-//
-// 严格约束：不改字体、不改 lead-byte 表、不劫持 sub_591DB0、不动其他文本。
+// 严格约束：不改字体、不改字节、不改 lead-byte 表、不碰显示链路。
+//           两个 hook 都调用原函数后原样返回，零副作用。
 // ============================================================================
-
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <string.h>
+#include <intrin.h>
 
-// crack 版 IAT 槽位（VA）
-static const DWORD IAT_LOADSTRINGA = 0x0066F508;
+// ---- 地址（crack 版 VA）----
+static const DWORD VA_TEXTKEY        = 0x00591DB0;  // sub_591DB0(a1,uID)->char*
+static const DWORD RVA_IAT_CreateFont = 0x0026F05C;  // gdi32!CreateFontIndirectA
+static const DWORD RVA_IAT_FindRes    = 0x0026F184;  // kernel32!FindResourceA
 
-typedef int (__stdcall *PFN_LoadStringA)(HINSTANCE, UINT, LPSTR, int);
-typedef int (__stdcall *PFN_LoadStringW)(HINSTANCE, UINT, LPWSTR, int);
+// ---- 类型 ----
+typedef char* (__stdcall *PFN_TEXTKEY)(void*, UINT);
+typedef HFONT (WINAPI *PFN_CreateFontIndirectA)(const LOGFONTA*);
+typedef HRSRC (WINAPI *PFN_FindResourceA)(HMODULE, LPCSTR, LPCSTR);
 
-static PFN_LoadStringA g_origLoadStringA = NULL;
-static PFN_LoadStringW g_loadStringW     = NULL;   // 从 user32 动态取
-static HMODULE g_hLangModule = NULL;               // Language.dll 基址（缓存）
+// ---- 全局 ----
 static FILE* g_log = NULL;
 static wchar_t g_logPath[MAX_PATH] = { 0 };
 static DWORD g_t0 = 0, g_tLast = 0, g_seq = 0;
-static int g_hitCount = 0;       // 命中 Language.dll 的次数
-static int g_failCount = 0;      // 转换失败次数
 
 static void Log(const char* fmt, ...)
 {
@@ -41,17 +38,12 @@ static void Log(const char* fmt, ...)
         if (!g_log) return;
     }
     DWORD now = GetTickCount();
-    if (g_t0 == 0) g_t0 = now;
-    DWORD rel = now - g_t0;
-    DWORD dt = (g_tLast == 0) ? 0 : (now - g_tLast);
-    g_tLast = now;
-    DWORD seq = ++g_seq;
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    fprintf(g_log, "[%02d:%02d:%02d.%03d +%6ums d+%5ums #%05u] ",
-            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, rel, dt, seq);
-    va_list ap;
-    va_start(ap, fmt);
+    SYSTEMTIME st; GetLocalTime(&st);
+    va_list ap; va_start(ap, fmt);
+    fprintf(g_log, "[%02d:%02d:%02d.%03d | +%6lu | d+%4lu | #%05lu] ",
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+            now - g_t0, now - g_tLast, g_seq);
+    g_tLast = now; g_seq++;
     vfprintf(g_log, fmt, ap);
     va_end(ap);
     fputc('\n', g_log);
@@ -60,147 +52,182 @@ static void Log(const char* fmt, ...)
 
 static void InitLogPath(HMODULE hMod)
 {
-    wchar_t path[MAX_PATH] = { 0 };
-    GetModuleFileNameW(hMod, path, MAX_PATH);
-    wcsncpy_s(g_logPath, MAX_PATH, path, _TRUNCATE);
+    GetModuleFileNameW(hMod, g_logPath, MAX_PATH);
     wchar_t* p = wcsrchr(g_logPath, L'\\');
-    if (p) p[1] = 0;
+    if (p) *(p + 1) = L'\0';
     wcscat_s(g_logPath, MAX_PATH, L"MC2Hook.log");
+    // 启动时清空旧日志
+    FILE* f = _wfopen(g_logPath, L"w");
+    if (f) fclose(f);
 }
 
 static BOOL IsTargetExe()
 {
-    char path[MAX_PATH] = { 0 };
-    GetModuleFileNameA(NULL, path, MAX_PATH);
-    const char* name = strrchr(path, '\\');
-    name = name ? name + 1 : path;
-    Log("[init] 进程: %s", name);
-    if (_stricmp(name, "Mc2Rel_Crack.exe") != 0) {
-        Log("[init] 非 Mc2Rel_Crack.exe，不装 hook");
-        return FALSE;
-    }
+    char name[MAX_PATH] = { 0 };
+    GetModuleFileNameA(NULL, name, MAX_PATH);
+    char* p = strrchr(name, '\\');
+    const char* base = p ? p + 1 : name;
+    return _stricmp(base, "Mc2Rel_Crack.exe") == 0;
+}
+
+// ---- Inline hook 基础设施（5-byte E9）----
+struct InlineHook {
+    DWORD addr;
+    BYTE  saved[16];
+    BYTE* tramp;
+    BOOL  ok;
+};
+static InlineHook g_textHook;
+
+static BOOL InstallInline5(DWORD va, void* detour, InlineHook& h)
+{
+    BYTE* p = (BYTE*)va;
+    h.addr = va;
+    memcpy(h.saved, p, 16);
+    h.tramp = (BYTE*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!h.tramp) return FALSE;
+    memcpy(h.tramp, h.saved, 5);
+    h.tramp[5] = 0xE9;
+    DWORD back = (DWORD)((DWORD_PTR)(p + 5) - (DWORD_PTR)(h.tramp + 5 + 5));
+    memcpy(h.tramp + 6, &back, 4);
+
+    DWORD old = 0;
+    if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old)) return FALSE;
+    p[0] = 0xE9;
+    DWORD rel = (DWORD)((DWORD_PTR)detour - (DWORD_PTR)(p + 5));
+    memcpy(p + 1, &rel, 4);
+    DWORD tmp = 0;
+    VirtualProtect(p, 5, old, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), p, 5);
+    h.ok = TRUE;
     return TRUE;
 }
 
-// 判断 hInstance 是不是 Language.dll。
-// 注意：Language.dll 由 sub_591A00 用 LoadLibraryA 加载，时机晚于本 DLL，
-//       所以每次调用都查一次模块名，命中后缓存基址。
-static BOOL IsLanguageDll(HINSTANCE h)
+// ---- 文本键 detour：只记录，不改 ----
+static int g_txtCount = 0;
+static char* __stdcall HookTextKey(void* a1, UINT uID)
 {
-    if (!h) return FALSE;
-    if (g_hLangModule && h == g_hLangModule) return TRUE;
+    PFN_TEXTKEY orig = (PFN_TEXTKEY)g_textHook.tramp;
+    char* buf = orig ? orig(a1, uID) : NULL;
 
-    wchar_t path[MAX_PATH] = { 0 };
-    DWORD n = GetModuleFileNameW((HMODULE)h, path, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return FALSE;
-    const wchar_t* name = wcsrchr(path, L'\\');
-    name = name ? name + 1 : path;
-    if (_wcsicmp(name, L"Language.dll") == 0) {
-        g_hLangModule = (HMODULE)h;
-        Log("[init] Language.dll 基址 = %p (已缓存)", h);
-        return TRUE;
+    if (buf && g_txtCount < 400) {
+        g_txtCount++;
+        // 计算可见长度（DBCS 字符串以 0 结尾，最多打 64 字节）
+        int n = 0;
+        while (n < 64 && buf[n] != 0) n++;
+        // 字节 hex（最多 48 字节）
+        char hex[130] = { 0 };
+        int hmax = n < 48 ? n : 48;
+        for (int i = 0; i < hmax; i++) {
+            char tmp[4];
+            sprintf_s(tmp, sizeof(tmp), "%02X", (unsigned char)buf[i]);
+            strcat_s(hex, sizeof(hex), tmp);
+        }
+        // caller 返回地址
+        void* ret = _ReturnAddress();
+        Log("[txt] #%d a1=%p uID=%u len=%d caller=0x%08X hex=%s",
+            g_txtCount, a1, uID, n, (DWORD)(DWORD_PTR)ret, hex);
     }
-    return FALSE;
+    return buf;  // 原样返回，一个字节都不改
 }
 
-static int __stdcall HookLoadStringA(HINSTANCE hInst, UINT uID, LPSTR lpBuf, int cchMax)
+// ---- CreateFontIndirectA IAT hook：只记录，不改 ----
+static PFN_CreateFontIndirectA g_origCreateFont = NULL;
+static int g_fontCount = 0;
+static HFONT WINAPI HookCreateFont(const LOGFONTA* lf)
 {
-    // 非 Language.dll：完整放行，绝不碰
-    if (!IsLanguageDll(hInst)) {
-        return g_origLoadStringA(hInst, uID, lpBuf, cchMax);
+    if (lf && g_fontCount < 200) {
+        g_fontCount++;
+        Log("[font] #%d name='%.32s' charset=%d height=%d width=%d weight=%d quality=%d italic=%d underline=%d",
+            g_fontCount, lf->lfFaceName, lf->lfCharSet, lf->lfHeight, lf->lfWidth,
+            lf->lfWeight, lf->lfQuality, lf->lfItalic, lf->lfUnderline);
     }
+    return g_origCreateFont ? g_origCreateFont(lf) : NULL;
+}
 
-    // Language.dll：用 W 版取 UTF-16LE 原文，再转 CP950(Big5)
-    if (!g_loadStringW) {
-        g_loadStringW = (PFN_LoadStringW)GetProcAddress(GetModuleHandleA("user32.dll"), "LoadStringW");
-        if (!g_loadStringW) {
-            Log("[err] LoadStringW 取不到，回退原函数");
-            return g_origLoadStringA(hInst, uID, lpBuf, cchMax);
-        }
-    }
-
-    // W 版 cch 按字符数，A 版 cch 按字节数；用 cchMax/2 作上限（保守）
-    int wcap = cchMax / 2;
-    if (wcap < 2) wcap = 2;
-    LPWSTR wbuf = (LPWSTR)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)wcap * sizeof(WCHAR));
-    if (!wbuf) {
-        Log("[err] HeapAlloc 失败，回退原函数");
-        return g_origLoadStringA(hInst, uID, lpBuf, cchMax);
-    }
-    wbuf[0] = 0;
-
-    int wlen = g_loadStringW(hInst, uID, wbuf, wcap);
-    int outLen = 0;
-
-    if (wlen > 0) {
-        // UTF-16LE 繁体 → Big5(CP950) 字节
-        outLen = WideCharToMultiByte(950, 0, wbuf, wlen,
-                                     lpBuf, cchMax - 1, NULL, NULL);
-        if (outLen > 0) {
-            lpBuf[outLen] = 0;
-            g_hitCount++;
-            if (g_hitCount <= 8 || uID < 3) {
-                Log("[hit] uID=%u wlen=%d -> Big5 %d bytes, first8=%02X%02X%02X%02X%02X%02X%02X%02X",
-                    uID, wlen, outLen,
-                    (unsigned char)lpBuf[0], (unsigned char)lpBuf[1],
-                    (unsigned char)lpBuf[2], (unsigned char)lpBuf[3],
-                    (unsigned char)lpBuf[4], (unsigned char)lpBuf[5],
-                    (unsigned char)lpBuf[6], (unsigned char)lpBuf[7]);
-            }
+// ---- FindResourceA IAT hook：记录从资源直接加载的文本 ----
+static PFN_FindResourceA g_origFindRes = NULL;
+static int g_resCount = 0;
+static HRSRC WINAPI HookFindResourceA(HMODULE hMod, LPCSTR lpName, LPCSTR lpType)
+{
+    if (g_resCount < 200) {
+        g_resCount++;
+        // lpName 可能是 MAKEINTRESOURCE（低16位为ID，高16位为0）
+        unsigned int nameId = (unsigned int)(DWORD_PTR)lpName;
+        if ((nameId & 0xFFFF0000) == 0) {
+            Log("[res] #%d FindResource(h=%p) type='%.24s' intID=%u caller=0x%08X",
+                g_resCount, hMod, lpType ? lpType : "(null)", nameId & 0xFFFF,
+                (DWORD)(DWORD_PTR)_ReturnAddress());
         } else {
-            g_failCount++;
-            Log("[err] WideCharToMultiByte(950) 失败 uID=%u wlen=%d err=%u",
-                uID, wlen, GetLastError());
+            Log("[res] #%d FindResource(h=%p) type='%.24s' name='%.32s' caller=0x%08X",
+                g_resCount, hMod, lpType ? lpType : "(null)", lpName,
+                (DWORD)(DWORD_PTR)_ReturnAddress());
         }
-    } else {
-        // W 版取不到（该 ID 不存在等）→ 回退原 A 版
-        Log("[miss] uID=%u W版返回%d, 回退A版", uID, wlen);
-        outLen = g_origLoadStringA(hInst, uID, lpBuf, cchMax);
     }
-
-    HeapFree(GetProcessHeap(), 0, wbuf);
-    return outLen;   // A 版语义：字节数
+    return g_origFindRes ? g_origFindRes(hMod, lpName, lpType) : NULL;
 }
 
+// 通用 IAT 替换：从 crack 版 RVA 计算运行时 VA，校验后打补丁
+static void HookIat(DWORD rva, void* expect, void* detour, DWORD* slotOut, const char* tag)
+{
+    HMODULE mod = GetModuleHandleA(NULL);
+    DWORD iat = (DWORD)mod + rva;
+    DWORD* slot = (DWORD*)iat;
+    void* orig = (void*)*slot;
+    Log("[init] IAT %s @0x%08X orig=%p expect=%p", tag, iat, orig, expect);
+    if (!orig || (expect && orig != expect)) {
+        Log("[init] !! %s IAT 值不符，跳过", tag);
+        return;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(slot, 4, PAGE_READWRITE, &old)) return;
+    *slot = (DWORD)detour;
+    DWORD tmp = 0;
+    VirtualProtect(slot, 4, old, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), slot, 4);
+    *slotOut = (DWORD)orig;
+    Log("[init] %s hook 安装成功", tag);
+}
+
+static void InstallIatHook()
+{
+    HMODULE gdi = GetModuleHandleA("gdi32.dll");
+    void* expFont = gdi ? (void*)GetProcAddress(gdi, "CreateFontIndirectA") : NULL;
+    HookIat(RVA_IAT_CreateFont, expFont, HookCreateFont,
+            (DWORD*)&g_origCreateFont, "CreateFontIndirectA");
+
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    void* expRes = k32 ? (void*)GetProcAddress(k32, "FindResourceA") : NULL;
+    HookIat(RVA_IAT_FindRes, expRes, HookFindResourceA,
+            (DWORD*)&g_origFindRes, "FindResourceA");
+}
+
+// ---- 入口 ----
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
-        InitLogPath(hModule);
-        FILE* f = _wfopen(g_logPath, L"w");
-        if (f) fclose(f);
-        Log("==== MC2Hook 原型#2（LoadStringA→CP950）启动 ====");
-        Log("[legend] 钟点.毫秒 | 相对ms | 间隔ms | 序号; hit=命中Language.dll并转Big5");
         if (!IsTargetExe()) return TRUE;
+        g_t0 = g_tLast = GetTickCount();
+        InitLogPath(hModule);
+        Log("==== MC2Hook 纯诊断版（只记录不修改）启动 ====");
+        Log("[legend] hex=文本键返回的原始字节; charset=字体字符集(134=GB2312,136=BIG5,0=ANSI)");
 
-        HMODULE mod = GetModuleHandleA(NULL);
-        DWORD iat = (DWORD)mod + (IAT_LOADSTRINGA - 0x400000);
-        DWORD* slot = (DWORD*)iat;
-        g_origLoadStringA = (PFN_LoadStringA)*slot;
-
-        HMODULE u32 = GetModuleHandleA("user32.dll");
-        void* expect = u32 ? (void*)GetProcAddress(u32, "LoadStringA") : NULL;
-        Log("[init] IAT 0x%08X 原值=%p 期望LoadStringA=%p", iat, (void*)g_origLoadStringA, expect);
-        if (!g_origLoadStringA || (expect && (void*)g_origLoadStringA != expect)) {
-            Log("[init] !! IAT 原值与期望不符，放弃 hook");
-            return TRUE;
+        // 校验序言字节：应为 a1 34 1e 6b 00
+        BYTE* p = (BYTE*)((DWORD)GetModuleHandleA(NULL) + (VA_TEXTKEY - 0x400000));
+        Log("[init] textkey 序言: %02X %02X %02X %02X %02X",
+            p[0], p[1], p[2], p[3], p[4]);
+        if (p[0] == 0xA1 && p[2] == 0x1E && p[3] == 0x6B) {
+            if (InstallInline5((DWORD)p, HookTextKey, g_textHook))
+                Log("[init] 文本键 hook 安装成功 @0x%08X", (DWORD)p);
+            else
+                Log("[init] !! 文本键 hook 安装失败");
+        } else {
+            Log("[init] !! 序言不匹配，跳过文本键 hook");
         }
 
-        DWORD old = 0;
-        if (!VirtualProtect(slot, 4, PAGE_READWRITE, &old)) {
-            Log("[init] VirtualProtect 失败");
-            return TRUE;
-        }
-        *slot = (DWORD)HookLoadStringA;
-        DWORD tmp = 0;
-        VirtualProtect(slot, 4, old, &tmp);
-        FlushInstructionCache(GetCurrentProcess(), slot, 4);
-
-        Log("[init] hook 安装成功: LoadStringA -> %p", HookLoadStringA);
-        Log("[init] 完成");
-    } else if (reason == DLL_PROCESS_DETACH) {
-        Log("==== MC2Hook 卸载 (hit=%d fail=%d) ====", g_hitCount, g_failCount);
-        if (g_log) { fclose(g_log); g_log = NULL; }
+        InstallIatHook();
+        Log("[init] 诊断 hook 就绪");
     }
     return TRUE;
 }
