@@ -1,42 +1,38 @@
-// MC2Hook.asi — 原型#1：inline hook sub_5C9E70，阻断 DirectDraw 独占全屏
+// MC2Hook.asi — 原型#2：精确 hook LoadStringA，仅对 Language.dll 走 CP950(Big5) 转换
 // 非官方个人作品，未获游戏官方授权；禁止商业使用。
 // ============================================================================
 // 目标：Mc2Rel_Crack.exe（明文构建，ImageBase 0x00400000）
-// 原理：sub_5C9E70 是 IDirectDraw7::SetCooperativeLevel 的封装：
-//         int __stdcall sub_5C9E70(void* pDD, HWND hwnd, DWORD flags)
-//       内部调用 vtable[+0x50]，最终 ret 0xC（stdcall 清 3 个参数）。
-//       唯一独占调用点是 sub_598EF0 @ 0x59910B，flags=17(0x11)
-//       = DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN。
-//       本插件在 detour 里把 0x11 改成 0x08(DDSCL_NORMAL)，让游戏以为独占
-//       成功，实际是窗口模式；其余 4 处本来就传 8，放行不动。
+//
+// 根因：Language.dll 的字符串是 UTF-16LE 繁体，但游戏用 LoadStringA（A 版）
+//       按进程 ACP=936(GBK) 转成 ANSI，再用"新細明體"(Big5 charset) 渲染
+//       → 字节与字体 charset 不匹配 → 菜单乱码。
+//       mc2res.dll 的版权串走另一路径，显示正常。
+//
+// 修复：hook LoadStringA（IAT VA 0x66F508），仅当 hInstance == Language.dll
+//       模块基址时：用 LoadStringW 取 UTF-16LE 原文 → WideCharToMultiByte(CP950)
+//       转成 Big5 字节写回 lpBuffer。其余模块（含 mc2res.dll）一律放行原函数。
+//
+// 严格约束：不改字体、不改 lead-byte 表、不劫持 sub_591DB0、不动其他文本。
 // ============================================================================
 
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
-#include <intrin.h>   // _ReturnAddress()：记录是谁调用的目标函数
 
-// sub_5C9E70 (VA) = base(0x400000) + RVA(0x1C9E70)
-static const DWORD RVA_SETCOOP = 0x1C9E70;
+// crack 版 IAT 槽位（VA）
+static const DWORD IAT_LOADSTRINGA = 0x0066F508;
 
-// 序言前 6 字节校验：55 8B EC 8B 4D 0C
-static const BYTE EXPECT_PROLOGUE[6] = { 0x55, 0x8B, 0xEC, 0x8B, 0x4D, 0x0C };
+typedef int (__stdcall *PFN_LoadStringA)(HINSTANCE, UINT, LPSTR, int);
+typedef int (__stdcall *PFN_LoadStringW)(HINSTANCE, UINT, LPWSTR, int);
 
-typedef int (__stdcall *PFN_SETCoop)(void* pDD, void* hwnd, DWORD flags);
-
-struct InlineHook6 {
-    DWORD  va;
-    BYTE   orig[6];
-    BYTE*  tramp;          // 原始 6 字节 + E9 跳回
-    BOOL   ok;
-};
-
-static InlineHook6 g_hook;
+static PFN_LoadStringA g_origLoadStringA = NULL;
+static PFN_LoadStringW g_loadStringW     = NULL;   // 从 user32 动态取
+static HMODULE g_hLangModule = NULL;               // Language.dll 基址（缓存）
 static FILE* g_log = NULL;
 static wchar_t g_logPath[MAX_PATH] = { 0 };
-static DWORD g_t0 = 0;          // 进程启动参考点（GetTickCount）
-static DWORD g_tLast = 0;       // 上一条日志的时间，用于算间隔
-static DWORD g_seq = 0;         // 日志序号
+static DWORD g_t0 = 0, g_tLast = 0, g_seq = 0;
+static int g_hitCount = 0;       // 命中 Language.dll 的次数
+static int g_failCount = 0;      // 转换失败次数
 
 static void Log(const char* fmt, ...)
 {
@@ -44,21 +40,16 @@ static void Log(const char* fmt, ...)
         g_log = _wfopen(g_logPath, L"a");
         if (!g_log) return;
     }
-
-    // 时间戳：绝对钟点 + 相对启动毫秒 + 距上一条的间隔 + 序号
     DWORD now = GetTickCount();
     if (g_t0 == 0) g_t0 = now;
     DWORD rel = now - g_t0;
-    DWORD dt  = (g_tLast == 0) ? 0 : (now - g_tLast);
+    DWORD dt = (g_tLast == 0) ? 0 : (now - g_tLast);
     g_tLast = now;
     DWORD seq = ++g_seq;
-
     SYSTEMTIME st;
     GetLocalTime(&st);
     fprintf(g_log, "[%02d:%02d:%02d.%03d +%6ums d+%5ums #%05u] ",
-            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-            rel, dt, seq);
-
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, rel, dt, seq);
     va_list ap;
     va_start(ap, fmt);
     vfprintf(g_log, fmt, ap);
@@ -77,7 +68,6 @@ static void InitLogPath(HMODULE hMod)
     wcscat_s(g_logPath, MAX_PATH, L"MC2Hook.log");
 }
 
-// 只认 crack 版；加壳原版布局不同，硬打会崩
 static BOOL IsTargetExe()
 {
     char path[MAX_PATH] = { 0 };
@@ -92,67 +82,84 @@ static BOOL IsTargetExe()
     return TRUE;
 }
 
-// detour：签名必须与目标一致（__stdcall, 3 参数, ret 0xC）
-static int __stdcall DetourSetCoop(void* pDD, void* hwnd, DWORD flags)
+// 判断 hInstance 是不是 Language.dll。
+// 注意：Language.dll 由 sub_591A00 用 LoadLibraryA 加载，时机晚于本 DLL，
+//       所以每次调用都查一次模块名，命中后缓存基址。
+static BOOL IsLanguageDll(HINSTANCE h)
 {
-    DWORD newFlags = flags;
-    if (newFlags == 0x11) newFlags = 0x08;   // 独占 -> 窗口
+    if (!h) return FALSE;
+    if (g_hLangModule && h == g_hLangModule) return TRUE;
 
-    // 返回地址 = 游戏里 call sub_5C9E70 的下一条指令 VA
-    // 0x599110 = 唯一独占调用点；0x599926/0x5999DC/... = 清理点
-    void* caller = _ReturnAddress();
-    DWORD tid = GetCurrentThreadId();
-
-    PFN_SETCoop orig = (PFN_SETCoop)g_hook.tramp;
-    int hr = orig ? orig(pDD, hwnd, newFlags) : 0x80004005;
-
-    Log("[hook] SCL pDD=%p hwnd=%p flags 0x%X->0x%X hr=0x%08X caller=0x%p tid=%u",
-        pDD, hwnd, flags, newFlags, hr, caller, tid);
-    return hr;
+    wchar_t path[MAX_PATH] = { 0 };
+    DWORD n = GetModuleFileNameW((HMODULE)h, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return FALSE;
+    const wchar_t* name = wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    if (_wcsicmp(name, L"Language.dll") == 0) {
+        g_hLangModule = (HMODULE)h;
+        Log("[init] Language.dll 基址 = %p (已缓存)", h);
+        return TRUE;
+    }
+    return FALSE;
 }
 
-// 6 字节 inline hook：E9 rel32 + 90，trampoline 复原完整 6 字节再跳回
-static BOOL InstallHook6(DWORD va, void* detour)
+static int __stdcall HookLoadStringA(HINSTANCE hInst, UINT uID, LPSTR lpBuf, int cchMax)
 {
-    BYTE* p = (BYTE*)va;
-    g_hook.va = va;
-    memcpy(g_hook.orig, p, 6);
-
-    Log("[hook] 目标 0x%08X 序言: %02X %02X %02X %02X %02X %02X",
-        va, p[0], p[1], p[2], p[3], p[4], p[5]);
-    if (memcmp(g_hook.orig, EXPECT_PROLOGUE, 6) != 0) {
-        Log("[hook] !! 序言不匹配（地址/版本错误），放弃 hook，避免崩溃");
-        return FALSE;
+    // 非 Language.dll：完整放行，绝不碰
+    if (!IsLanguageDll(hInst)) {
+        return g_origLoadStringA(hInst, uID, lpBuf, cchMax);
     }
 
-    // trampoline
-    g_hook.tramp = (BYTE*)VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!g_hook.tramp) { Log("[hook] VirtualAlloc 失败"); return FALSE; }
-    memcpy(g_hook.tramp, g_hook.orig, 6);                       // 完整 6 字节原指令
-    g_hook.tramp[6] = 0xE9;                                     // 跳回 p+6
-    DWORD back = (DWORD)((DWORD_PTR)(p + 6) - (DWORD_PTR)(g_hook.tramp + 6 + 5));
-    memcpy(g_hook.tramp + 7, &back, 4);
-
-    // 原函数打 E9 rel32 + NOP（覆盖 6 字节）
-    BYTE patch[6];
-    patch[0] = 0xE9;
-    DWORD rel = (DWORD)((DWORD_PTR)detour - (DWORD_PTR)(p + 5));
-    memcpy(patch + 1, &rel, 4);
-    patch[5] = 0x90;
-
-    DWORD old = 0;
-    if (!VirtualProtect(p, 6, PAGE_EXECUTE_READWRITE, &old)) {
-        Log("[hook] VirtualProtect(RWX) 失败");
-        return FALSE;
+    // Language.dll：用 W 版取 UTF-16LE 原文，再转 CP950(Big5)
+    if (!g_loadStringW) {
+        g_loadStringW = (PFN_LoadStringW)GetProcAddress(GetModuleHandleA("user32.dll"), "LoadStringW");
+        if (!g_loadStringW) {
+            Log("[err] LoadStringW 取不到，回退原函数");
+            return g_origLoadStringA(hInst, uID, lpBuf, cchMax);
+        }
     }
-    memcpy(p, patch, 6);
-    DWORD tmp = 0;
-    VirtualProtect(p, 6, old, &tmp);
-    FlushInstructionCache(GetCurrentProcess(), p, 6);
 
-    g_hook.ok = TRUE;
-    Log("[hook] 安装成功: 0x%08X -> detour %p, tramp %p", va, detour, g_hook.tramp);
-    return TRUE;
+    // W 版 cch 按字符数，A 版 cch 按字节数；用 cchMax/2 作上限（保守）
+    int wcap = cchMax / 2;
+    if (wcap < 2) wcap = 2;
+    LPWSTR wbuf = (LPWSTR)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)wcap * sizeof(WCHAR));
+    if (!wbuf) {
+        Log("[err] HeapAlloc 失败，回退原函数");
+        return g_origLoadStringA(hInst, uID, lpBuf, cchMax);
+    }
+    wbuf[0] = 0;
+
+    int wlen = g_loadStringW(hInst, uID, wbuf, wcap);
+    int outLen = 0;
+
+    if (wlen > 0) {
+        // UTF-16LE 繁体 → Big5(CP950) 字节
+        outLen = WideCharToMultiByte(950, 0, wbuf, wlen,
+                                     lpBuf, cchMax - 1, NULL, NULL);
+        if (outLen > 0) {
+            lpBuf[outLen] = 0;
+            g_hitCount++;
+            if (g_hitCount <= 8 || uID < 3) {
+                Log("[hit] uID=%u wlen=%d -> Big5 %d bytes, first8=%02X%02X%02X%02X%02X%02X%02X%02X",
+                    uID, wlen, outLen,
+                    (unsigned char)lpBuf[0], (unsigned char)lpBuf[1],
+                    (unsigned char)lpBuf[2], (unsigned char)lpBuf[3],
+                    (unsigned char)lpBuf[4], (unsigned char)lpBuf[5],
+                    (unsigned char)lpBuf[6], (unsigned char)lpBuf[7]);
+            }
+        } else {
+            g_failCount++;
+            Log("[err] WideCharToMultiByte(950) 失败 uID=%u wlen=%d err=%u",
+                uID, wlen, GetLastError());
+        }
+    } else {
+        // W 版取不到（该 ID 不存在等）→ 回退原 A 版
+        Log("[miss] uID=%u W版返回%d, 回退A版", uID, wlen);
+        outLen = g_origLoadStringA(hInst, uID, lpBuf, cchMax);
+    }
+
+    HeapFree(GetProcessHeap(), 0, wbuf);
+    return outLen;   // A 版语义：字节数
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
@@ -160,20 +167,39 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         InitLogPath(hModule);
-        // 每次启动重写日志，避免上一次测试的记录混进来
         FILE* f = _wfopen(g_logPath, L"w");
         if (f) fclose(f);
-        Log("==== MC2Hook 原型#1b（带时间戳/caller）启动 ====");
-        Log("[legend] 列: 钟点.毫秒 | 相对启动ms | 距上条ms | 序号; caller=调用返回VA, tid=线程ID");
+        Log("==== MC2Hook 原型#2（LoadStringA→CP950）启动 ====");
+        Log("[legend] 钟点.毫秒 | 相对ms | 间隔ms | 序号; hit=命中Language.dll并转Big5");
         if (!IsTargetExe()) return TRUE;
 
         HMODULE mod = GetModuleHandleA(NULL);
-        DWORD va = (DWORD)mod + RVA_SETCOOP;
-        Log("[init] 模块基址 %p, hook VA 0x%08X", mod, va);
-        InstallHook6(va, (void*)DetourSetCoop);
-        Log("[init] 完成（ok=%d）", g_hook.ok);
+        DWORD iat = (DWORD)mod + (IAT_LOADSTRINGA - 0x400000);
+        DWORD* slot = (DWORD*)iat;
+        g_origLoadStringA = (PFN_LoadStringA)*slot;
+
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        void* expect = u32 ? (void*)GetProcAddress(u32, "LoadStringA") : NULL;
+        Log("[init] IAT 0x%08X 原值=%p 期望LoadStringA=%p", iat, (void*)g_origLoadStringA, expect);
+        if (!g_origLoadStringA || (expect && (void*)g_origLoadStringA != expect)) {
+            Log("[init] !! IAT 原值与期望不符，放弃 hook");
+            return TRUE;
+        }
+
+        DWORD old = 0;
+        if (!VirtualProtect(slot, 4, PAGE_READWRITE, &old)) {
+            Log("[init] VirtualProtect 失败");
+            return TRUE;
+        }
+        *slot = (DWORD)HookLoadStringA;
+        DWORD tmp = 0;
+        VirtualProtect(slot, 4, old, &tmp);
+        FlushInstructionCache(GetCurrentProcess(), slot, 4);
+
+        Log("[init] hook 安装成功: LoadStringA -> %p", HookLoadStringA);
+        Log("[init] 完成");
     } else if (reason == DLL_PROCESS_DETACH) {
-        Log("==== MC2Hook 卸载 ====");
+        Log("==== MC2Hook 卸载 (hit=%d fail=%d) ====", g_hitCount, g_failCount);
         if (g_log) { fclose(g_log); g_log = NULL; }
     }
     return TRUE;
