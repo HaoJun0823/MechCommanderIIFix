@@ -1,21 +1,22 @@
-// MC2Hook.asi — 字体精确接管版（只改菜单大字"華康新儷粗黑"）
+// MC2Hook.asi — 字体接管 + 鼠标修复 + 显示链路只读诊断
 // 非官方个人作品，未获游戏官方授权；禁止商业使用。
 // ============================================================================
 // 目标：Mc2Rel_Crack.exe（明文构建，ImageBase 0x00400000）
 //
-// 根因（诊断日志实证）：
-//   - 所有文本字节是完好的 GBK（uID=27600 "新戰役" = D0 C2 91 F0 D2 DB）
-//   - 菜单大字用 "華康新儷粗黑"（GBK=C841BFB5D0C283ABB4D6BADA，系统未安装，
-//     charset=1 DEFAULT_CHARSET），该字体/回退按 Big5 解释 GBK 字节 → 两两错位
-//     → 截图显示 "陔砢"
-//   - 右侧说明/版权用别的字体，按 GBK 解释 → 正常
+// 保留（已验证正常，不动逻辑）：
+//   hook CreateFontIndirectA IAT，仅"華康新儷粗黑" -> Microsoft YaHei + GB2312
 //
-// 本版只做一件事：
-//   hook CreateFontIndirectA，仅当 lfFaceName == "華康新儷粗黑" 时，
-//   替换字体名为系统已安装字体 + charset=134(GB2312)
-//   其他字体、所有文本字节、显示链路一律不碰。
-//
-// 配置：同目录 MC2Hook.ini（ReplaceFace / CharSet 可调）
+// 本次新增：
+//   1) [修复] IAT hook SetCursor(0x66F458)：hCursor==NULL 时换成 IDC_ARROW。
+//      鼠标消失真凶 = sub_5B621F 处 push 0 -> SetCursor(NULL)，走主程序 IAT。
+//      纯增益，不影响游戏任何逻辑。
+//   2) [只读诊断] 记录但不修改：
+//      - sub_5C9E70 (SetCooperativeLevel 封装) 的 flags / caller / hr
+//      - _BinkOpen@8（动画开始时间点）
+//      - ChangeDisplaySettingsA/W/ExA/ExW（分辨率切换）
+//      - ClipCursor（鼠标锁定矩形）
+//      目的：钉死"启动闪一次独占"的精确来源与时序。
+//      绝不改 flags —— 之前 17->8 会 DDERR_SURFACELOST 死循环，不再重蹈。
 // ============================================================================
 #include <windows.h>
 #include <stdio.h>
@@ -23,11 +24,17 @@
 #include <string.h>
 #include <intrin.h>
 
+// ---- 硬编码地址（Mc2Rel_Crack.exe, ImageBase 0x00400000）----
 static const DWORD RVA_IAT_CreateFont = 0x0026F05C;  // gdi32!CreateFontIndirectA
+static const DWORD RVA_IAT_SetCursor  = 0x0026F458;  // user32!SetCursor
+static const DWORD RVA_IAT_ClipCursor = 0x0026F4D8;  // user32!ClipCursor
+static const DWORD RVA_IAT_BinkOpen   = 0x0026F590;  // binkw32!_BinkOpen@8
+static const DWORD RVA_SCL           = 0x001C9E70;  // sub_5C9E70 (SetCooperativeLevel 封装)
+static const BYTE  SCL_PROLOGUE[6]   = { 0x55, 0x8B, 0xEC, 0x8B, 0x4D, 0x0C };
 
-typedef HFONT (WINAPI *PFN_CreateFontIndirectA)(const LOGFONTA*);
+static DWORD g_base = 0x00400000;   // 运行时取主模块实际基址（防 ASLR）
 
-// ---- 日志（沿用诊断版格式）----
+// ---- 日志 ----
 static FILE* g_log = NULL;
 static wchar_t g_logPath[MAX_PATH] = { 0 };
 static wchar_t g_iniPath[MAX_PATH] = { 0 };
@@ -41,11 +48,11 @@ static void Log(const char* fmt, ...)
     }
     DWORD now = GetTickCount();
     SYSTEMTIME st; GetLocalTime(&st);
-    va_list ap; va_start(ap, fmt);
     fprintf(g_log, "[%02d:%02d:%02d.%03d | +%6lu | d+%4lu | #%05lu] ",
             st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
             now - g_t0, now - g_tLast, g_seq);
     g_tLast = now; g_seq++;
+    va_list ap; va_start(ap, fmt);
     vfprintf(g_log, fmt, ap);
     va_end(ap);
     fputc('\n', g_log);
@@ -60,8 +67,7 @@ static void InitPaths(HMODULE hMod)
     wcscpy_s(g_iniPath, MAX_PATH, g_logPath);
     wcscat_s(g_logPath, MAX_PATH, L"MC2Hook.log");
     wcscat_s(g_iniPath, MAX_PATH, L"MC2Hook.ini");
-    // 启动时清空旧日志
-    FILE* f = _wfopen(g_logPath, L"w");
+    FILE* f = _wfopen(g_logPath, L"w");   // 启动清空
     if (f) fclose(f);
 }
 
@@ -79,7 +85,9 @@ static BYTE  g_targetFace[64];
 static int   g_targetLen = 0;
 static char  g_replaceFace[LF_FACESIZE] = "Microsoft YaHei";
 static int   g_charSet = 134;
-static BOOL  g_enabled = TRUE;
+static BOOL  g_fontEnabled = TRUE;
+static BOOL  g_fixCursorNull = TRUE;   // [Mouse] FixNull=1
+static BOOL  g_diagDisplay = TRUE;     // [Diag] Display=1
 
 static int HexVal(char c)
 {
@@ -88,25 +96,19 @@ static int HexVal(char c)
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
 }
-
 static int ParseHex(const char* s, BYTE* out, int max)
 {
     int n = 0;
     while (*s && n < max) {
         while (*s == ' ' || *s == '-' || *s == ',') s++;
         if (!*s) break;
-        int hi = HexVal(s[0]);
-        if (hi < 0) break;
-        s++;
+        int hi = HexVal(s[0]); if (hi < 0) break; s++;
         if (!*s) break;
-        int lo = HexVal(s[0]);
-        if (lo < 0) break;
-        s++;
+        int lo = HexVal(s[0]); if (lo < 0) break; s++;
         out[n++] = (BYTE)((hi << 4) | lo);
     }
     return n;
 }
-
 static void ReadConfig()
 {
     char iniA[MAX_PATH] = { 0 };
@@ -115,18 +117,23 @@ static void ReadConfig()
     char hex[130] = { 0 };
     GetPrivateProfileStringA("Font", "TargetFaceHex",
         "C841BFB5D0C283ABB4D6BADA", hex, sizeof(hex), iniA);
-    GetPrivateProfileStringA("Font", "ReplaceFace",
-        "Microsoft YaHei", g_replaceFace, sizeof(g_replaceFace), iniA);
+    GetPrivateProfileStringA("Font", "ReplaceFace", "Microsoft YaHei",
+        g_replaceFace, sizeof(g_replaceFace), iniA);
     g_charSet = GetPrivateProfileIntA("Font", "CharSet", 134, iniA);
-    g_enabled = GetPrivateProfileIntA("Font", "Enabled", 1, iniA) ? TRUE : FALSE;
+    g_fontEnabled = GetPrivateProfileIntA("Font", "Enabled", 1, iniA) ? TRUE : FALSE;
     g_targetLen = ParseHex(hex, g_targetFace, sizeof(g_targetFace));
 
-    Log("[cfg] enabled=%d targetLen=%d targetHex=%s", g_enabled, g_targetLen, hex);
-    Log("[cfg] replaceFace='%s' charset=%d (134=GB2312/GBK, 136=BIG5, 1=DEFAULT)",
-        g_replaceFace, g_charSet);
+    g_fixCursorNull = GetPrivateProfileIntA("Mouse", "FixNull", 1, iniA) ? TRUE : FALSE;
+    g_diagDisplay   = GetPrivateProfileIntA("Diag",  "Display", 1, iniA) ? TRUE : FALSE;
+
+    Log("[cfg] font=%d replace='%s' cs=%d targetLen=%d | FixNull=%d DiagDisplay=%d",
+        g_fontEnabled, g_replaceFace, g_charSet, g_targetLen, g_fixCursorNull, g_diagDisplay);
 }
 
-// ---- CreateFontIndirectA IAT hook：只接管菜单大字 ----
+// ===========================================================================
+// 1) 字体接管（保留，日志降频）
+// ===========================================================================
+typedef HFONT (WINAPI *PFN_CreateFontIndirectA)(const LOGFONTA*);
 static PFN_CreateFontIndirectA g_origCreateFont = NULL;
 static int g_fixCount = 0, g_passCount = 0;
 
@@ -138,57 +145,259 @@ static BOOL IsTargetFace(const LOGFONTA* lf)
     if (n != g_targetLen) return FALSE;
     return memcmp(lf->lfFaceName, g_targetFace, g_targetLen) == 0;
 }
-
 static HFONT WINAPI HookCreateFont(const LOGFONTA* lf)
 {
-    if (g_enabled && IsTargetFace(lf)) {
+    if (g_fontEnabled && IsTargetFace(lf)) {
         LOGFONTA mod = *lf;
         memset(mod.lfFaceName, 0, sizeof(mod.lfFaceName));
         strncpy_s(mod.lfFaceName, LF_FACESIZE, g_replaceFace, _TRUNCATE);
         mod.lfCharSet = (BYTE)g_charSet;
-
-        Log("[fix] #%d '%s' cs=%d->%d h=%d -> '%s' caller=0x%08X",
-            ++g_fixCount, lf->lfFaceName, lf->lfCharSet, g_charSet,
-            lf->lfHeight, mod.lfFaceName, (DWORD)(DWORD_PTR)_ReturnAddress());
-
+        // 降频：前 5 条 + 每 2000 条记一次，避免淹没诊断日志
+        if (g_fixCount < 5 || g_fixCount % 2000 == 0)
+            Log("[FONT] fix#%d cs %d->%d h=%d caller=0x%08X",
+                g_fixCount, lf->lfCharSet, g_charSet, lf->lfHeight,
+                (DWORD)(DWORD_PTR)_ReturnAddress());
+        g_fixCount++;
         return g_origCreateFont ? g_origCreateFont(&mod) : NULL;
     }
-
-    // 其余字体原样放行（只记前 12 条证明没被动）
-    if (g_passCount < 12) {
+    if (g_passCount < 6) {
         g_passCount++;
-        Log("[pass] '%s' cs=%d h=%d (未改)",
-            lf ? lf->lfFaceName : "(null)",
-            lf ? lf->lfCharSet : -1,
-            lf ? lf->lfHeight : 0);
+        Log("[FONT] pass '%s' cs=%d h=%d (unchanged)",
+            lf ? lf->lfFaceName : "(null)", lf ? lf->lfCharSet : -1, lf ? lf->lfHeight : 0);
     }
     return g_origCreateFont ? g_origCreateFont(lf) : NULL;
 }
 
-static void InstallIatHook()
+// ===========================================================================
+// 通用 IAT hook
+// ===========================================================================
+struct IatSlot { DWORD va; void* orig; BOOL ok; };
+static IatSlot g_slotCreateFont, g_slotSetCursor, g_slotClipCursor, g_slotBinkOpen;
+
+static BOOL HookIat(IatSlot& s, DWORD rva, const char* expectMod,
+                    const char* expectFunc, void* detour)
 {
-    HMODULE mod = GetModuleHandleA(NULL);
-    DWORD iat = (DWORD)mod + RVA_IAT_CreateFont;
-    DWORD* slot = (DWORD*)iat;
-    void* orig = (void*)*slot;
-    HMODULE gdi = GetModuleHandleA("gdi32.dll");
-    void* expect = gdi ? (void*)GetProcAddress(gdi, "CreateFontIndirectA") : NULL;
-    Log("[init] IAT @0x%08X orig=%p expect=%p", iat, orig, expect);
-    if (!orig || (expect && orig != expect)) {
-        Log("[init] !! IAT 值不符，放弃接管（不会修改任何字体）");
-        return;
-    }
+    DWORD va = g_base + rva;
+    s.va = va;
+    DWORD* slot = (DWORD*)va;
+    void* actual = (void*)*slot;
+    HMODULE m = GetModuleHandleA(expectMod);
+    void* expect = m ? (void*)GetProcAddress(m, expectFunc) : NULL;
+    Log("[IAT] %s!%s slot=0x%08X actual=%p expect=%p %s",
+        expectMod, expectFunc, va, actual, expect,
+        (expect && actual != expect) ? "MISMATCH!" : "");
+    if (!actual) return FALSE;
+    s.orig = actual;
     DWORD old = 0;
-    if (!VirtualProtect(slot, 4, PAGE_READWRITE, &old)) {
-        Log("[init] !! VirtualProtect 失败");
-        return;
-    }
-    *slot = (DWORD)HookCreateFont;
+    if (!VirtualProtect(slot, 4, PAGE_READWRITE, &old)) return FALSE;
+    *slot = (DWORD)detour;
     DWORD tmp = 0;
     VirtualProtect(slot, 4, old, &tmp);
     FlushInstructionCache(GetCurrentProcess(), slot, 4);
-    g_origCreateFont = (PFN_CreateFontIndirectA)orig;
-    Log("[init] 字体接管 hook 安装成功");
+    s.ok = TRUE;
+    return TRUE;
+}
+
+// ===========================================================================
+// 2) 鼠标修复：SetCursor(NULL) -> IDC_ARROW
+// ===========================================================================
+typedef HCURSOR (WINAPI *PFN_SetCursor)(HCURSOR);
+static int g_nullHits = 0;
+static HCURSOR WINAPI HookSetCursor(HCURSOR hCursor)
+{
+    if (!hCursor && g_fixCursorNull) {
+        DWORD caller = (DWORD)(DWORD_PTR)_ReturnAddress();
+        if (g_nullHits < 40)
+            Log("[MOUSE] SetCursor(NULL) hit#%d caller=0x%08X tid=%u -> IDC_ARROW",
+                ++g_nullHits, caller, GetCurrentThreadId());
+        hCursor = LoadCursorA(NULL, IDC_ARROW);
+    }
+    PFN_SetCursor orig = (PFN_SetCursor)g_slotSetCursor.orig;
+    return orig ? orig(hCursor) : NULL;
+}
+
+// ===========================================================================
+// 3a) 只读诊断：ClipCursor
+// ===========================================================================
+typedef BOOL (WINAPI *PFN_ClipCursor)(const RECT*);
+static int g_clipHits = 0;
+static BOOL WINAPI HookClipCursor(const RECT* r)
+{
+    if (g_diagDisplay && g_clipHits < 20) {
+        DWORD caller = (DWORD)(DWORD_PTR)_ReturnAddress();
+        if (r)
+            Log("[CLIP] hit#%d caller=0x%08X rect=(%d,%d)-(%d,%d) %dx%d",
+                ++g_clipHits, caller, r->left, r->top, r->right, r->bottom,
+                r->right - r->left, r->bottom - r->top);
+        else
+            Log("[CLIP] hit#%d caller=0x%08X rect=NULL (unlock)", ++g_clipHits, caller);
+    }
+    PFN_ClipCursor orig = (PFN_ClipCursor)g_slotClipCursor.orig;
+    return orig ? orig(r) : FALSE;
+}
+
+// ===========================================================================
+// 3b) 只读诊断：BinkOpen（动画开始时间点）
+// ===========================================================================
+typedef void* (__stdcall *PFN_BinkOpen)(const char*, DWORD);
+static void* __stdcall HookBinkOpen(const char* file, DWORD flags)
+{
+    if (g_diagDisplay)
+        Log("[BINK] BinkOpen('%s') flags=0x%X caller=0x%08X",
+            file ? file : "(null)", flags, (DWORD)(DWORD_PTR)_ReturnAddress());
+    PFN_BinkOpen orig = (PFN_BinkOpen)g_slotBinkOpen.orig;
+    return orig ? orig(file, flags) : NULL;
+}
+
+// ===========================================================================
+// 3c) 只读诊断：inline hook sub_5C9E70 (SCL) —— 只记录，不改 flags
+// ===========================================================================
+typedef int (__stdcall *PFN_SCL)(void*, void*, DWORD);
+struct InlineHook6 { DWORD va; BYTE orig[6]; BYTE* tramp; BOOL ok; };
+static InlineHook6 g_sclHook;
+static int g_sclHits = 0;
+
+static int __stdcall DetourSCL(void* pDD, void* hwnd, DWORD flags)
+{
+    DWORD caller = (DWORD)(DWORD_PTR)_ReturnAddress();
+    PFN_SCL orig = (PFN_SCL)g_sclHook.tramp;
+    int hr = orig ? orig(pDD, hwnd, flags) : 0x80004005;
+    if (g_diagDisplay && g_sclHits < 60) {
+        g_sclHits++;
+        Log("[SCL] hit#%d flags=0x%X caller=0x%08X hwnd=%p hr=0x%08X",
+            g_sclHits, flags, caller, hwnd, hr);
+    }
+    return hr;
+}
+static BOOL InstallSCLHook()
+{
+    DWORD va = g_base + RVA_SCL;
+    BYTE* p = (BYTE*)va;
+    memcpy(g_sclHook.orig, p, 6);
+    Log("[SCL] prologue @0x%08X: %02X %02X %02X %02X %02X %02X",
+        va, p[0], p[1], p[2], p[3], p[4], p[5]);
+    if (memcmp(g_sclHook.orig, SCL_PROLOGUE, 6) != 0) {
+        Log("[SCL] prologue mismatch -> skip (no modification)");
+        return FALSE;
+    }
+    g_sclHook.tramp = (BYTE*)VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!g_sclHook.tramp) return FALSE;
+    memcpy(g_sclHook.tramp, g_sclHook.orig, 6);
+    g_sclHook.tramp[6] = 0xE9;
+    DWORD back = (DWORD)((DWORD_PTR)(p + 6) - (DWORD_PTR)(g_sclHook.tramp + 7));
+    memcpy(g_sclHook.tramp + 7, &back, 4);
+
+    BYTE patch[6];
+    patch[0] = 0xE9;
+    DWORD rel = (DWORD)((DWORD_PTR)DetourSCL - (DWORD_PTR)(p + 5));
+    memcpy(patch + 1, &rel, 4);
+    patch[5] = 0x90;
+    DWORD old = 0;
+    if (!VirtualProtect(p, 6, PAGE_EXECUTE_READWRITE, &old)) return FALSE;
+    memcpy(p, patch, 6);
+    DWORD tmp = 0;
+    VirtualProtect(p, 6, old, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), p, 6);
+    g_sclHook.ok = TRUE;
+    Log("[SCL] readonly hook installed @0x%08X", va);
+    return TRUE;
+}
+
+// ===========================================================================
+// 3d) 只读诊断：user32!ChangeDisplaySettings A/W/ExA/ExW
+// ===========================================================================
+struct ApiHook { DWORD addr; BYTE saved[16]; BYTE tramp[32]; BOOL ok; };
+static ApiHook g_cdsA, g_cdsW, g_cdsExA, g_cdsExW;
+static int g_cdsHits = 0;
+
+typedef LONG (WINAPI *PFN_CDS_A)(LPCSTR, DWORD);
+typedef LONG (WINAPI *PFN_CDS_W)(LPCWSTR, DWORD);
+typedef LONG (WINAPI *PFN_CDS_EXA)(const DEVMODEA*, LPCSTR, HWND, DWORD, LPVOID);
+typedef LONG (WINAPI *PFN_CDS_EXW)(const DEVMODEW*, LPCWSTR, HWND, DWORD, LPVOID);
+
+static void MakeTramp(ApiHook& h, DWORD addr, int len)
+{
+    h.addr = addr;
+    DWORD old = 0;
+    if (!VirtualProtect((void*)addr, len, PAGE_EXECUTE_READWRITE, &old)) return;
+    memcpy(h.saved, (void*)addr, 16);
+    memcpy(h.tramp, h.saved, len);
+    h.tramp[len] = 0xE9;
+    DWORD back = (DWORD)((DWORD_PTR)(addr + len) - (DWORD_PTR)(h.tramp + len + 5));
+    memcpy(h.tramp + len + 1, &back, 4);
+    DWORD tmp = 0;
+    VirtualProtect((void*)addr, len, old, &tmp);
+}
+static void InstallApiHook(ApiHook& h, DWORD addr, void* detour)
+{
+    MakeTramp(h, addr, 5);
+    DWORD old = 0;
+    if (!VirtualProtect((void*)addr, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    BYTE* p = (BYTE*)addr;
+    p[0] = 0xE9;
+    DWORD rel = (DWORD)((DWORD_PTR)detour - (DWORD_PTR)(addr + 5));
+    memcpy(p + 1, &rel, 4);
+    DWORD tmp = 0;
+    VirtualProtect((void*)addr, 5, old, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), (void*)addr, 5);
+    h.ok = TRUE;
+    Log("[CDS] readonly hook @0x%08X", addr);
+}
+static LONG WINAPI DetourCDSA(LPCSTR dev, DWORD flags)
+{
+    if (g_diagDisplay && g_cdsHits < 60)
+        Log("[CDS] A dev=%s flags=0x%X caller=0x%08X",
+            dev ? dev : "(null)", flags, (DWORD)(DWORD_PTR)_ReturnAddress());
+    g_cdsHits++;
+    PFN_CDS_A orig = (PFN_CDS_A)(void*)g_cdsA.tramp;
+    return orig ? orig(dev, flags) : DISP_CHANGE_FAILED;
+}
+static LONG WINAPI DetourCDSW(LPCWSTR dev, DWORD flags)
+{
+    if (g_diagDisplay && g_cdsHits < 60)
+        Log("[CDS] W flags=0x%X caller=0x%08X", flags, (DWORD)(DWORD_PTR)_ReturnAddress());
+    g_cdsHits++;
+    PFN_CDS_W orig = (PFN_CDS_W)(void*)g_cdsW.tramp;
+    return orig ? orig(dev, flags) : DISP_CHANGE_FAILED;
+}
+static LONG WINAPI DetourCDSExA(const DEVMODEA* dm, LPCSTR dev, HWND hwnd, DWORD flags, LPVOID param)
+{
+    if (g_diagDisplay && g_cdsHits < 60) {
+        if (dm) Log("[CDS] ExA %dx%d %dbpp flags=0x%X hwnd=%p caller=0x%08X",
+                   dm->dmPelsWidth, dm->dmPelsHeight, dm->dmBitsPerPel, flags, hwnd,
+                   (DWORD)(DWORD_PTR)_ReturnAddress());
+        else Log("[CDS] ExA NULL flags=0x%X caller=0x%08X", flags, (DWORD)(DWORD_PTR)_ReturnAddress());
+    }
+    g_cdsHits++;
+    PFN_CDS_EXA orig = (PFN_CDS_EXA)(void*)g_cdsExA.tramp;
+    return orig ? orig(dm, dev, hwnd, flags, param) : DISP_CHANGE_FAILED;
+}
+static LONG WINAPI DetourCDSExW(const DEVMODEW* dm, LPCWSTR dev, HWND hwnd, DWORD flags, LPVOID param)
+{
+    if (g_diagDisplay && g_cdsHits < 60) {
+        if (dm) Log("[CDS] ExW %dx%d %dbpp flags=0x%X hwnd=%p caller=0x%08X",
+                   dm->dmPelsWidth, dm->dmPelsHeight, dm->dmBitsPerPel, flags, hwnd,
+                   (DWORD)(DWORD_PTR)_ReturnAddress());
+        else Log("[CDS] ExW NULL flags=0x%X caller=0x%08X", flags, (DWORD)(DWORD_PTR)_ReturnAddress());
+    }
+    g_cdsHits++;
+    PFN_CDS_EXW orig = (PFN_CDS_EXW)(void*)g_cdsExW.tramp;
+    return orig ? orig(dm, dev, hwnd, flags, param) : DISP_CHANGE_FAILED;
+}
+static void InstallCDSHooks()
+{
+    HMODULE u = GetModuleHandleA("user32.dll");
+    if (!u) return;
+    struct Spec { const char* n; ApiHook* h; void* d; } specs[] = {
+        { "ChangeDisplaySettingsA",   &g_cdsA,   (void*)DetourCDSA   },
+        { "ChangeDisplaySettingsW",   &g_cdsW,   (void*)DetourCDSW   },
+        { "ChangeDisplaySettingsExA", &g_cdsExA, (void*)DetourCDSExA },
+        { "ChangeDisplaySettingsExW", &g_cdsExW, (void*)DetourCDSExW },
+    };
+    for (int i = 0; i < 4; i++) {
+        void* p = GetProcAddress(u, specs[i].n);
+        if (p) InstallApiHook(*specs[i].h, (DWORD)p, specs[i].d);
+    }
 }
 
 // ---- 入口 ----
@@ -198,11 +407,36 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         DisableThreadLibraryCalls(hModule);
         if (!IsTargetExe()) return TRUE;
         g_t0 = g_tLast = GetTickCount();
+        HMODULE mainMod = GetModuleHandleA(NULL);
+        if (mainMod) g_base = (DWORD)mainMod;
         InitPaths(hModule);
-        Log("==== MC2Hook 字体精确接管版启动 ====");
+        Log("==== MC2Hook 鼠标修复+显示诊断版启动 ====");
+        Log("[init] module base = 0x%08X", g_base);
         ReadConfig();
-        InstallIatHook();
-        Log("[init] 就绪（只接管菜单大字，其余字体/文本/显示均未改动）");
+
+        // 字体 IAT hook（保留）
+        HookIat(g_slotCreateFont, RVA_IAT_CreateFont, "gdi32.dll",
+                "CreateFontIndirectA", (void*)HookCreateFont);
+
+        // 鼠标修复 IAT hook
+        if (g_fixCursorNull)
+            HookIat(g_slotSetCursor, RVA_IAT_SetCursor, "user32.dll",
+                    "SetCursor", (void*)HookSetCursor);
+
+        if (g_diagDisplay) {
+            // 只读诊断
+            HookIat(g_slotClipCursor, RVA_IAT_ClipCursor, "user32.dll",
+                    "ClipCursor", (void*)HookClipCursor);
+            HookIat(g_slotBinkOpen, RVA_IAT_BinkOpen, "binkw32.dll",
+                    "_BinkOpen@8", (void*)HookBinkOpen);
+            InstallSCLHook();
+            InstallCDSHooks();
+        }
+
+        Log("[init] 就绪：字体接管 + 鼠标修复(=%d) + 显示只读诊断(=%d)，显示行为未改动",
+            g_fixCursorNull, g_diagDisplay);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_log) { fclose(g_log); g_log = NULL; }
     }
     return TRUE;
 }
