@@ -15,6 +15,9 @@ work/
 *.log
 *.log.txt
 
+# 交付打包（游戏完整包 / 源码快照，不进 git）
+dist/*.zip
+
 # 本地归档（正式备份在 git tag: backup/pre-rewrite-20261130）
 _archive/
 
